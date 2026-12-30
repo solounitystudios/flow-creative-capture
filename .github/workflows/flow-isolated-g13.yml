@@ -1,0 +1,231 @@
+name: FLOW isolated public-source gates
+on:
+  push:
+    branches: [flow-ci-isolated-g13-20261230]
+    paths: ['.github/workflows/flow-isolated-g13.yml']
+permissions:
+  contents: read
+concurrency:
+  group: flow-isolated-g13
+  cancel-in-progress: false
+env:
+  CI: 'true'
+  NEXT_TELEMETRY_DISABLED: '1'
+  NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321'
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_placeholder0000000000000000'
+  NEXT_PUBLIC_FLOW_DEMO_MODE: 'false'
+jobs:
+  platform-pr:
+    name: Public PR #${{ matrix.pr }} current-main virtual tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - pr: 28
+            sha: ce18e1738e68295f641afbc12f3e244d379e5f9f
+          - pr: 29
+            sha: 508b2fb9403ac45b2289400405b126697c134dbe
+          - pr: 30
+            sha: ba4a6c0beae4a96fce6985065b4cf80fe7fa0d62
+          - pr: 31
+            sha: 8b96d27449eaade95093338f4c9ab6ace2a104ec
+          - pr: 32
+            sha: 10859cc7fd78debd9a8766da0feeca890d482461
+          - pr: 33
+            sha: 0bd702684817ef7c8d42c5e20c537d32bca24b84
+          - pr: 38
+            sha: 61f2e7a7d22dde3ac7c74abb6731df7af71c1215
+          - pr: 40
+            sha: 71d00c99bb79604948f2f6b41c9de58d5dcae254
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: solounitystudios/flow-platform
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: platform
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Reconcile pinned public source without merge or push
+        working-directory: platform
+        env:
+          EXPECTED_HEAD: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          tree="$(git merge-tree --write-tree e97021d4097a1d01c8a418cdd488bd5e4a68c794 "$EXPECTED_HEAD")"
+          git read-tree --reset -u "$tree"
+          echo "Virtual tree $tree; no remote mutation"
+      - name: Install lockfile
+        working-directory: platform
+        run: npm ci --no-audit --no-fund
+      - name: Credential-free unit and security regression
+        working-directory: platform
+        run: npm test
+      - name: Typecheck
+        working-directory: platform
+        run: npm run typecheck
+      - name: Lint
+        working-directory: platform
+        run: npm run lint
+      - name: Build with loopback placeholders
+        working-directory: platform
+        run: npm run build
+  public-provider:
+    name: Public Passport PR 33 local Supabase Auth REST Storage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: solounitystudios/flow-platform
+          ref: 0bd702684817ef7c8d42c5e20c537d32bca24b84
+          fetch-depth: 0
+          persist-credentials: false
+          path: platform
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Install pinned public project dependencies
+        working-directory: platform
+        run: |
+          set -euo pipefail
+          tree="$(git merge-tree --write-tree e97021d4097a1d01c8a418cdd488bd5e4a68c794 0bd702684817ef7c8d42c5e20c537d32bca24b84)"
+          git read-tree --reset -u "$tree"
+          echo "Virtual tree $tree"
+          npm ci --no-audit --no-fund
+      - name: Disposable local provider tests
+        working-directory: platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          unset SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD DATABASE_URL SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY DOCKER_HOST DOCKER_CONTEXT
+          export SUPABASE_TELEMETRY_DISABLED=1
+          test "$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)")" != ""
+          docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)" | grep -q '^unix://'
+          repo="$PWD"
+          work="$(mktemp -d)"
+          cleanup() { (cd "$work" && supabase stop >/dev/null 2>&1 || true); rm -rf "$work"; }
+          trap cleanup EXIT
+          cd "$work"
+          supabase init >/dev/null
+          sed -i 's/^project_id = .*/project_id = "flow-public-ci-g13"/' supabase/config.toml
+          mkdir -p supabase/migrations
+          cp "$repo"/supabase/migrations/*.sql supabase/migrations/
+          if ! supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor,realtime > start.log 2>&1; then
+            echo 'Local CLI startup or migration replay failed; no hosted resources used.'
+            exit 1
+          fi
+          supabase status -o json > status.json
+          export STATUS_FILE="$work/status.json"
+          DB_URL="$(python3 - <<'PY'
+          import json,os,urllib.parse
+          d=json.load(open(os.environ['STATUS_FILE']))
+          a=urllib.parse.urlsplit(d['API_URL']); b=urllib.parse.urlsplit(d['DB_URL'])
+          assert a.scheme=='http' and a.hostname in ('127.0.0.1','localhost') and a.port==54321
+          assert b.scheme in ('postgres','postgresql') and b.hostname in ('127.0.0.1','localhost') and b.port==54322
+          print(d['DB_URL'])
+          PY
+          )"
+          expected="$(find supabase/migrations -name '*.sql' | wc -l | tr -d ' ')"
+          actual="$(psql "$DB_URL" -X -Atqc 'select count(*) from supabase_migrations.schema_migrations')"
+          test "$actual" = "$expected"
+          echo "PASS actual local Supabase migration history: $actual"
+          for f in "$repo"/tests/db/*.test.sql; do
+            cat "$repo/tests/db/_helpers.sql" "$f" | psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 >/dev/null
+            echo "PASS local provider SQL suite $(basename "$f")"
+          done
+          cd "$repo"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { randomUUID, randomBytes } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { createClient } from '@supabase/supabase-js';
+          const d=JSON.parse(readFileSync(process.env.STATUS_FILE,'utf8'));
+          const u=new URL(d.API_URL);
+          assert.equal(u.protocol,'http:'); assert(['localhost','127.0.0.1'].includes(u.hostname)); assert.equal(u.port,'54321');
+          const opts={auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}};
+          const svc=createClient(u.origin,d.SERVICE_ROLE_KEY,opts);
+          const user=createClient(u.origin,d.ANON_KEY,opts);
+          const anon=createClient(u.origin,d.ANON_KEY,opts);
+          const ok=(r,label)=>{assert(!r.error,label);return r.data};
+          const email=randomUUID()+'@fixture.invalid',password=randomBytes(24).toString('hex');
+          const uid=ok(await svc.auth.admin.createUser({email,password,email_confirm:true}),'synthetic user creation').user.id;
+          assert.equal(ok(await user.auth.signInWithPassword({email,password}),'real local sign-in').user.id,uid);
+          const bio='Synthetic flow CI '+randomUUID();
+          ok(await user.from('profiles').update({bio}).eq('id',uid),'signed-in owned profile update');
+          assert.equal(ok(await user.from('profiles').select('bio').eq('id',uid).single(),'owned profile read').bio,bio);
+          const bucket='flow-public-ci-'+randomUUID();
+          ok(await svc.storage.createBucket(bucket,{public:false}),'local private bucket creation');
+          const payload=Buffer.from('synthetic fixture '+randomUUID());
+          ok(await svc.storage.from(bucket).upload('fixture.txt',payload,{contentType:'text/plain'}),'private upload');
+          const kept=ok(await svc.storage.from(bucket).download('fixture.txt'),'private service download');
+          assert.deepEqual(Buffer.from(await kept.arrayBuffer()),payload);
+          assert((await anon.storage.from(bucket).download('fixture.txt')).error,'anonymous access denied');
+          ok(await user.auth.signOut(),'local signout');
+          console.log('PASS actual local GoTrue sign-in, owned profile REST persistence, exact private Storage bytes, anonymous denial and signout.');
+          JS
+  gateway:
+    name: Public PR 33 real local PostgREST gateway
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: solounitystudios/flow-platform
+          ref: 0bd702684817ef7c8d42c5e20c537d32bca24b84
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - name: Public source local gateway acceptance only
+        run: npm run test:e2e:gateway
+  public-capture-soak:
+    name: Public Capture baseline 60-minute continuous regression soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0f08c38332dbc9435e7a680575c7248fa0672b67
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+      - name: Run actual public engine and Studio suites continuously for 3600 seconds
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import time,subprocess,json
+          start=time.monotonic(); cycles=0
+          while time.monotonic()-start < 3600:
+              subprocess.run(['npm','test'],check=True)
+              subprocess.run(['npm','test','--workspace=apps/capture-studio'],check=True)
+              cycles+=1
+              print(json.dumps({'event':'heartbeat','elapsed_seconds':round(time.monotonic()-start,3),'complete_regression_cycles':cycles}),flush=True)
+          print(json.dumps({'result':'pass','actual_elapsed_seconds':round(time.monotonic()-start,3),'complete_regression_cycles':cycles,'scope':'public Capture baseline only; not the private G11 Passport queue endurance'}),flush=True)
+          PY
+  apple-preflight:
+    name: Apple runner toolchain preflight (no private iOS source)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Verify native Apple compiler and available simulators
+        run: |
+          set -euo pipefail
+          swift --version
+          xcodebuild -version
+          xcrun simctl list devices available
+          echo 'TOOLCHAIN_ONLY: actual native FLOW source and XCTest are not in the public Capture baseline.'
