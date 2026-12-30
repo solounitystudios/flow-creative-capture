@@ -1,0 +1,135 @@
+name: FLOW isolated provider retry
+on:
+  push:
+    branches: [flow-ci-isolated-g13-20261230]
+    paths: ['.github/workflows/flow-isolated-provider-retry.yml']
+permissions:
+  contents: read
+concurrency:
+  group: flow-isolated-provider-retry
+  cancel-in-progress: false
+env:
+  CI: 'true'
+  NEXT_TELEMETRY_DISABLED: '1'
+  NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321'
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_placeholder0000000000000000'
+  NEXT_PUBLIC_FLOW_DEMO_MODE: 'false'
+jobs:
+  public-provider:
+    name: Public Passport PR 33 provider explicit config retry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: solounitystudios/flow-platform
+          ref: 0bd702684817ef7c8d42c5e20c537d32bca24b84
+          fetch-depth: 0
+          persist-credentials: false
+          path: platform
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Install pinned public project dependencies
+        working-directory: platform
+        run: |
+          set -euo pipefail
+          tree="$(git merge-tree --write-tree e97021d4097a1d01c8a418cdd488bd5e4a68c794 0bd702684817ef7c8d42c5e20c537d32bca24b84)"
+          git read-tree --reset -u "$tree"
+          echo "Virtual tree $tree"
+          npm ci --no-audit --no-fund
+      - name: Disposable local provider tests
+        working-directory: platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          unset SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD DATABASE_URL SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY DOCKER_HOST DOCKER_CONTEXT
+          export SUPABASE_TELEMETRY_DISABLED=1
+          test "$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)")" != ""
+          docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)" | grep -q '^unix://'
+          repo="$PWD"
+          work="$(mktemp -d)"
+          cleanup() { (cd "$work" && supabase stop --workdir "$work" >/dev/null 2>&1 || true); rm -rf "$work"; }
+          trap cleanup EXIT
+          cd "$work"
+          supabase --version
+          mkdir -p supabase/migrations
+          cat > supabase/config.toml <<'TOML'
+          project_id = "flow-provider-retry-g13"
+          [api]
+          enabled = true
+          port = 54321
+          schemas = ["public", "graphql_public"]
+          extra_search_path = ["public", "extensions"]
+          [db]
+          port = 54322
+          shadow_port = 54320
+          major_version = 17
+          [auth]
+          enabled = true
+          site_url = "http://127.0.0.1:3000"
+          enable_signup = true
+          [storage]
+          enabled = true
+          TOML
+          test -s "$work/supabase/config.toml"
+          echo 'PASS explicit disposable Supabase config present'
+          cp "$repo"/supabase/migrations/*.sql supabase/migrations/
+          if ! supabase start --workdir "$work" -x studio,imgproxy,edge-runtime,logflare,vector,supavisor,realtime > start.log 2>&1; then
+            echo 'Local CLI startup or migration replay failed; no hosted resources used.'
+            grep -Ei 'error|failed|migration' start.log | tail -12 | cut -c1-240 || true
+            exit 1
+          fi
+          supabase status --workdir "$work" -o json > status.json
+          export STATUS_FILE="$work/status.json"
+          DB_URL="$(python3 - <<'PY'
+          import json,os,urllib.parse
+          d=json.load(open(os.environ['STATUS_FILE']))
+          a=urllib.parse.urlsplit(d['API_URL']); b=urllib.parse.urlsplit(d['DB_URL'])
+          assert a.scheme=='http' and a.hostname in ('127.0.0.1','localhost') and a.port==54321
+          assert b.scheme in ('postgres','postgresql') and b.hostname in ('127.0.0.1','localhost') and b.port==54322
+          print(d['DB_URL'])
+          PY
+          )"
+          expected="$(find supabase/migrations -name '*.sql' | wc -l | tr -d ' ')"
+          actual="$(psql "$DB_URL" -X -Atqc 'select count(*) from supabase_migrations.schema_migrations')"
+          test "$actual" = "$expected"
+          echo "PASS actual local Supabase migration history: $actual"
+          for f in "$repo"/tests/db/*.test.sql; do
+            cat "$repo/tests/db/_helpers.sql" "$f" | psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 >/dev/null
+            echo "PASS local provider SQL suite $(basename "$f")"
+          done
+          cd "$repo"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { randomUUID, randomBytes } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { createClient } from '@supabase/supabase-js';
+          const d=JSON.parse(readFileSync(process.env.STATUS_FILE,'utf8'));
+          const u=new URL(d.API_URL);
+          assert.equal(u.protocol,'http:'); assert(['localhost','127.0.0.1'].includes(u.hostname)); assert.equal(u.port,'54321');
+          const opts={auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}};
+          const svc=createClient(u.origin,(d.SERVICE_ROLE_KEY||d.SECRET_KEY),opts);
+          const user=createClient(u.origin,(d.ANON_KEY||d.PUBLISHABLE_KEY),opts);
+          const anon=createClient(u.origin,(d.ANON_KEY||d.PUBLISHABLE_KEY),opts);
+          const ok=(r,label)=>{assert(!r.error,label);return r.data};
+          const email=randomUUID()+'@fixture.invalid',password=randomBytes(24).toString('hex');
+          const uid=ok(await svc.auth.admin.createUser({email,password,email_confirm:true}),'synthetic user creation').user.id;
+          assert.equal(ok(await user.auth.signInWithPassword({email,password}),'real local sign-in').user.id,uid);
+          const bio='Synthetic flow CI '+randomUUID();
+          ok(await user.from('profiles').update({bio}).eq('id',uid),'signed-in owned profile update');
+          assert.equal(ok(await user.from('profiles').select('bio').eq('id',uid).single(),'owned profile read').bio,bio);
+          const bucket='flow-public-ci-'+randomUUID();
+          ok(await svc.storage.createBucket(bucket,{public:false}),'local private bucket creation');
+          const payload=Buffer.from('synthetic fixture '+randomUUID());
+          ok(await svc.storage.from(bucket).upload('fixture.txt',payload,{contentType:'text/plain'}),'private upload');
+          const kept=ok(await svc.storage.from(bucket).download('fixture.txt'),'private service download');
+          assert.deepEqual(Buffer.from(await kept.arrayBuffer()),payload);
+          assert((await anon.storage.from(bucket).download('fixture.txt')).error,'anonymous access denied');
+          ok(await user.auth.signOut(),'local signout');
+          console.log('PASS actual local GoTrue sign-in, owned profile REST persistence, exact private Storage bytes, anonymous denial and signout.');
+          JS
